@@ -139,7 +139,7 @@ with gr.Blocks(title="Franka AI Lock-In") as demo:
                 s = gr.Slider(0.0, 1.0, value=0.75, label="Sensitivity",
                               info="Higher finds fainter motion. 0.75 (5 dB above the local floor) is recommended; above 0.9 adds short fragments. The first 1 s is ignored.")
                 d = gr.Slider(0.0, 1.0, value=0.6, label="Denoise Strength",
-                              info="0 = no spectral denoising (still gated), 0.6 = standard Wiener filter, 1.0 = strongest (capped). The clean file is low-passed at 20 kHz.")
+                              info="0 = no spectral denoising (still gated), 0.6 = default (about 20 dB less background static), 1.0 = strongest. The clean file is low-passed at 20 kHz.")
                 hm = gr.Slider(0, 5, value=2.0, label="Head-Mute (s)")
                 nf = gr.Number(value=2048, label="N-FFT", precision=0)
                 hp = gr.Number(value=512, label="Hop", precision=0)

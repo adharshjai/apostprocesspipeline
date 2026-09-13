@@ -14,7 +14,10 @@ Pipeline
     (recorder start transient) is ignored, and a final segment shorter than 1 s that runs into the end of the file
     (recorder stop) is dropped.
  3. Noise profile per channel, re-estimated every 60 s from frames away from detected motion.
- 4. Synthesis pass, streamed: power-domain Wiener gain gated by the soft motion mask, inverse STFT, 24-bit output.
+ 4. Synthesis pass, streamed: per time-frequency gain sqrt(xi / (1 + xi)) with floor -25 dB, where xi is the a-priori
+    SNR from power smoothed over 9 frames x 3 bins against 2x the unbiased noise power; the smoothing removes the
+    musical-noise "static" of instantaneous gains. The gate has a 50 ms cosine attack before and a 300 ms release after
+    each movement (shortened so pauses between moves stay closed). Inverse STFT, 24-bit output.
     The clean output is low-passed at 20 kHz (removes a 40 kHz tone present in the recordings; no motion content was
     found above 20 kHz). The raw_gated output keeps the full band.
 
@@ -109,8 +112,21 @@ class FrankaProcessorV4:
     NOISE_BLOCK_S = 60.0
     NOISE_MIN_FRAMES = 50
     NOISE_FRAMES_PER_S = 20
-    GAIN_FLOOR = 0.2
+    GAIN_FLOOR = 0.2            # legacy rule only
     FADE_S = 0.05
+    # V5 denoiser: Wiener gain on a time-smoothed a-priori SNR with an unbiased (mean-power) noise estimate
+    GAIN_RULE = 'smoothed_snr'  # or 'legacy'
+    SNR_SMOOTH_FRAMES = 9       # ~48 ms: averaging the noise power estimate removes musical-noise flicker
+    SNR_SMOOTH_BINS = 3
+    BETA_REF = 2.0              # noise over-estimation at denoise 0.6
+    GMIN_DB_REF = -25.0         # suppression floor at denoise 0.6
+    GAIN_SMOOTH_FRAMES = 3
+    GAIN_EXP = 0.5              # square-root Wiener: gentler than the power gain on moderate-SNR robot sound
+    SYNTH_EXTRA_MARGIN = 16
+    # Gate shape: cosine attack before and release after each segment, never closing a pause completely
+    PRE_PAD_S = 0.05
+    POST_PAD_S = 0.3
+    MIN_PAUSE_S = 0.08
     # Interference and input checks
     ULTRA_BAND_HZ = (25000.0, 38000.0)
     ULTRA_FLAG_DB = 6.0
@@ -136,9 +152,8 @@ class FrankaProcessorV4:
 
     @staticmethod
     def denoise_to_oversubtraction(strength):
-        """Wiener over-subtraction factor: 0 -> 0 (no spectral denoising; still gated and low-passed), 0.6 -> 1.0
-        (Wiener gain with a median-magnitude noise profile, about 0.7x mean-power subtraction), 1.0 -> 1.25 (capped;
-        larger factors measurably add musical noise and remove robot signal above 9 kHz)."""
+        """Relative denoise strength: 0 -> 0 (no spectral denoising; still gated and low-passed), 0.6 -> 1.0 (default:
+        noise over-estimation BETA_REF and floor GMIN_DB_REF), 1.0 -> 1.25 (capped). Both scale with this factor."""
         strength = float(np.clip(strength, 0.0, 1.0))
         return strength / 0.6 if strength <= 0.6 else 1.0 + 0.25 * (strength - 0.6) / 0.4
 
@@ -369,19 +384,61 @@ class FrankaProcessorV4:
                     n_fallback += ch == 0
         return dict(values=profiles, n_blocks=n_blocks, n_fallback=int(n_fallback))
 
+    def _gate(self, motion, fps):
+        """Soft gate: 1 inside segments, cosine attack/release ramps in the padding, limited so pauses stay open."""
+        if self.PRE_PAD_S <= 0 and self.POST_PAD_S <= 0:
+            return ndi.uniform_filter1d(motion.astype(np.float32), _odd(self.FADE_S * fps), mode='nearest')
+        n = len(motion)
+        gate = motion.astype(np.float32)
+        starts, ends = _runs(motion)
+        pre, post, keep = self.PRE_PAD_S * fps, self.POST_PAD_S * fps, self.MIN_PAUSE_S * fps
+        for i, (a, b) in enumerate(zip(starts, ends)):
+            gap_before = a - ends[i - 1] if i > 0 else np.inf
+            gap_after = starts[i + 1] - b if i + 1 < len(starts) else np.inf
+            scale_b = min(1.0, max(0.0, (gap_before - keep) / (pre + post))) if np.isfinite(gap_before) else 1.0
+            scale_a = min(1.0, max(0.0, (gap_after - keep) / (pre + post))) if np.isfinite(gap_after) else 1.0
+            p_len = int(round(pre * scale_b))
+            if p_len > 0:
+                lo = max(0, a - p_len)
+                r = 0.5 * (1 - np.cos(np.pi * (np.arange(lo, a) - (a - p_len) + 1) / (p_len + 1)))
+                gate[lo:a] = np.maximum(gate[lo:a], r.astype(np.float32))
+            q_len = int(round(post * scale_a))
+            if q_len > 0:
+                hi = min(n, b + q_len)
+                r = 0.5 * (1 + np.cos(np.pi * (np.arange(b, hi) - b + 1) / (q_len + 1)))
+                gate[b:hi] = np.maximum(gate[b:hi], r.astype(np.float32))
+        return ndi.uniform_filter1d(gate, 3, mode='nearest')
+
+    def _gain(self, Z, noise_mag_sq, denoise_strength):
+        P = Z.real ** 2 + Z.imag ** 2
+        if self.GAIN_RULE == 'legacy':
+            Ps = ndi.convolve1d(P, np.array([0.25, 0.5, 0.25], np.float32), axis=1, mode='nearest')
+            return np.clip(1.0 - self.denoise_to_oversubtraction(denoise_strength) * noise_mag_sq / (Ps + 1e-20), self.GAIN_FLOOR, 1.0)
+        rel = self.denoise_to_oversubtraction(denoise_strength)          # 1.0 at the default 0.6
+        if rel <= 0:
+            return np.ones_like(P)
+        lam = noise_mag_sq / np.log(2.0)                                 # median |Z|^2 -> mean noise power
+        Ps = ndi.uniform_filter1d(P, self.SNR_SMOOTH_FRAMES, axis=1, mode='nearest')
+        if self.SNR_SMOOTH_BINS > 1:
+            Ps = ndi.uniform_filter1d(Ps, self.SNR_SMOOTH_BINS, axis=0, mode='nearest')
+        xi = np.maximum(Ps / (self.BETA_REF * rel * lam + 1e-30) - 1.0, 0.0)
+        gmin = 10 ** (self.GMIN_DB_REF * rel / 20.0)
+        gain = np.maximum((xi / (1.0 + xi)) ** self.GAIN_EXP, gmin).astype(np.float32)
+        if self.GAIN_SMOOTH_FRAMES > 1:
+            gain = ndi.uniform_filter1d(gain, self.GAIN_SMOOTH_FRAMES, axis=1, mode='nearest')
+        return gain
+
     # ------------------------------------------------------------------ pass 2
     def _synthesize(self, path, clean_path, raw_path, ana, motion, profiles, denoise_strength, info, progress):
         sr, N, C, hop, nfft, n_frames = ana['sr'], ana['N'], ana['C'], self.hop, self.n_fft, ana['n_frames']
-        soft = ndi.uniform_filter1d(motion.astype(np.float32), _odd(self.FADE_S * ana['fps']), mode='nearest')
-        over_sub = self.denoise_to_oversubtraction(denoise_strength)
+        soft = self._gate(motion, ana['fps'])
         hf_cut = ana['f_proc'] > self.lowpass_hz if self.lowpass_hz else None
         noise_pow = profiles['values'] ** 2                   # (C, bins, blocks)
         n_blocks = profiles['n_blocks']
         subtype = 'FLOAT' if info.subtype in ('FLOAT', 'DOUBLE') else 'PCM_24'
         fmt = 'RF64' if N * C * (4 if subtype == 'FLOAT' else 3) > 3.9e9 else 'WAV'
         step = max(1, int(self.block_seconds * sr / hop)) * hop
-        margin = nfft // hop + 1
-        smooth = np.array([0.25, 0.5, 0.25], np.float32)
+        margin = nfft // hop + 1 + self.SYNTH_EXTRA_MARGIN
         out_clipped = np.zeros(C, np.int64)
         with sf.SoundFile(path) as fin, \
                 sf.SoundFile(clean_path, 'w', sr, C, subtype=subtype, format=fmt) as fclean, \
@@ -404,10 +461,8 @@ class FrankaProcessorV4:
                 for ch in range(C):
                     _, _, Z = sps.stft(x[:, ch], nperseg=nfft, noverlap=nfft - hop, boundary=None, padded=False)
                     if sm.any():
-                        P = Z.real ** 2 + Z.imag ** 2
-                        P = ndi.convolve1d(P, smooth, axis=1, mode='nearest')
                         npow = noise_pow[ch, :, :1] if n_blocks == 1 else noise_pow[ch][:, j] * (1 - w) + noise_pow[ch][:, j + 1] * w
-                        gain = np.clip(1.0 - over_sub * npow / (P + 1e-20), self.GAIN_FLOOR, 1.0)
+                        gain = self._gain(Z, npow, denoise_strength)
                         if hf_cut is not None:
                             gain[hf_cut] = 0.0
                         Z *= (gain * sm[None, :]).astype(np.float32)

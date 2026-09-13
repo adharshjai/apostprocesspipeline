@@ -1,0 +1,20 @@
+# environments and tooling
+.venv/
+__pycache__/
+.pytest_cache/
+.idea/
+.gradio/
+.claude/
+.DS_Store
+
+# audio, generated outputs and caches
+*.wav
+*.WAV
+*.flac
+*.zip
+*.npz
+*.npz copy
+outputs/
+outputs_*/
+clean_out/
+out/

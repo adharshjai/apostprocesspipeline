@@ -20,17 +20,17 @@ clean_wav, raw_gated_wav, segments_csv, n = FrankaProcessorV4().process("recordi
 
 ## Outputs
 
-- `<name>_clean.wav`: denoised audio, silent outside detected movements, 24-bit, all channels.
-- `<name>_raw_gated.wav`: original audio, silent outside detected movements.
-- `<name>_segments.csv`: `start_sec, end_sec, interference` per movement; `interference` is 1 when broadband non-robot noise overlaps the movement.
+- `<name>_clean.wav`: denoised audio, low-passed at 20 kHz, silent outside detected movements except for a fade-in of up to 0.05 s before and a fade-out of up to 0.3 s after each, 24-bit PCM (32-bit float for floating-point input), all channels.
+- `<name>_raw_gated.wav`: original full-band audio with the same gate (silent outside movements and their fades).
+- `<name>_segments.csv`: `start_sec, end_sec, interference` per movement (seconds, rounded to 1 ms); `interference` is 1 when broadband non-robot noise is detected in more than half of the movement.
 
 ## How it works
 
-A per-file, two-pass pipeline: an analysis pass extracts detection and noise statistics, detection and noise estimation run on those statistics, and a synthesis pass applies a spectral gain and a movement gate. Both passes stream the file in blocks, so the audio is never loaded whole; the retained analysis features grow by about 0.6 MB per second of audio (measured: 1.4 GB peak memory and 41 s wall time for a 751 s, 4-channel, 96 kHz file on a 10-core laptop). The processor's previous version is kept as `legacy_v3.py`. All parameter values below are the defaults in `main.py`.
+A per-file, two-pass pipeline: an analysis pass extracts detection and noise statistics, detection and noise estimation run on those statistics, and a synthesis pass applies a spectral gain and a movement gate. Both passes stream the file in blocks, so the audio is never loaded whole; the retained analysis features grow by about 0.15 MB per channel per second of 96 kHz audio, 0.6 MB/s for 4 channels (measured: 1.4 GB peak memory and 41 s wall time for a 751 s, 4-channel, 96 kHz file on a 10-core laptop). The processor's previous version is kept as `legacy_v3.py`. All parameter values below are the defaults in `main.py`.
 
 ### Technical description
 
-**Signals and time-frequency grid.** Input $x_c[n]$, channels $c = 1..C$ ($C = 4$ in our recordings), sample rate $f_s = 96$ kHz, $N$ samples. All short-time Fourier transforms (STFTs) use a periodic Hann window and a hop of $H = 512$ samples (5.33 ms, frame rate $r = f_s/H = 187.5$ frames/s). Frame $k$ is centred on sample $kH$, $k = 0, \dots, K-1$ with $K = \lceil N/H \rceil + 1$, and samples outside the file are zero. Two window lengths share this frame grid: $M_d = 8192$ (85.3 ms, 11.7 Hz bin spacing) for detection and $M_p = 2048$ (21.3 ms, 46.9 Hz) for noise estimation, denoising and resynthesis. In the detection and interference statistics, frames whose window extends past either end of the file take the value of the nearest frame whose window lies fully inside it; noise estimation excludes such frames.
+**Signals and time-frequency grid.** Input $x_c[n]$, channels $c = 1..C$ ($C = 4$ in our recordings), sample rate $f_s = 96$ kHz, $N$ samples. All short-time Fourier transforms (STFTs) use a periodic Hann window and a hop of $H = 512$ samples (5.33 ms, frame rate $r = f_s/H = 187.5$ frames/s). Frame $k$ is centred on sample $kH$, $k = 0, \dots, K-1$ with $K = \lceil N/H \rceil + 1$, and samples outside the file are zero. Two window lengths share this frame grid: $M_d = 8192$ (85.3 ms, 11.7 Hz bin spacing) for the tonal detection feature, and $M_p = 2048$ (21.3 ms, 46.9 Hz) for the broadband split and interference levels, noise estimation, denoising and resynthesis. STFT coefficients are divided by the window sum (scipy's default scaling). In the detection and interference statistics, frames whose window extends past either end of the file take the value of the nearest frame whose window lies fully inside it; noise estimation excludes such frames.
 
 #### 1. Motion detection
 
@@ -41,9 +41,9 @@ L_c(k,f) = 20\log_{10}\!\left(|X^{d}_c(k,f)| + 10^{-9}\right), \qquad
 T(k) = \frac{1}{C}\sum_{c=1}^{C}\ \max_{f \in \mathcal{F}_d}\left[L_c(k,f) - B_c(k,f)\right]
 ```
 
-$B_c(k,f)$ is the 40th percentile of $L_c(\cdot,f)$ within each of $\max(1, \mathrm{round}(K/(30r)))$ equal-length blocks (about 30 s), linearly interpolated in $k$ between block centres. $T$ is median-filtered over 19 frames (101 ms) to give $v(k)$. A slow floor $F_v(k)$ is computed by taking the 20th percentile of $v$ in consecutive 188-frame (1 s) chunks, then the 10th percentile over a centred window of 61 chunks, then interpolating back to frames. The detection statistic is $e(k) = v(k) - F_v(k)$ in dB. For contrast, the 2-9 kHz band used by the previous detector is dominated by a stationary broadband component peaking near 7.5-8.5 kHz, to which motion adds only about 1-4 dB.
+$B_c(k,f)$ is the 40th percentile of $L_c(\cdot,f)$ within each of $\max(1, \mathrm{round}(K/(30r)))$ equal-length blocks (about 30 s), linearly interpolated in $k$ between block centres and held constant before the first and after the last centre. $T$ is median-filtered over 19 frames (101 ms) to give $v(k)$. A slow floor $F_v(k)$ is computed in three steps. First, take the 20th percentile of $v$ in consecutive 188-frame (1 s) chunks, padding the last partial chunk by repeating the final frame. Next, take the 10th percentile over a centred window of 61 chunks, extending the chunk sequence by repeating its first and last values. Finally, interpolate linearly between chunk centres, holding the value constant beyond the outermost centres. The detection statistic is $e(k) = v(k) - F_v(k)$ in dB. For contrast, the 2-9 kHz band used by the previous detector is dominated by a stationary broadband component peaking near 7.5-8.5 kHz, to which motion adds only about 1-4 dB.
 
-*Hysteresis.* With sensitivity $s \in [0,1]$ (default 0.75), the enter threshold is $\theta_{on} = 3.5 + 6(1-s)$ dB (5 dB by default) and the leave threshold is $\theta_{off} = 0.6\theta_{on}$. The first 1 s is excluded ($e = -\infty$) because of a recorder start transient. The motion mask is the union of the connected runs of frames with $e(k) > \theta_{off}$ that contain at least one frame with $e(k) > \theta_{on}$. Interior gaps shorter than 0.2 s are then filled, and runs shorter than 0.3 s are removed.
+*Hysteresis.* With sensitivity $s \in [0,1]$ (default 0.75), the enter threshold is $\theta_{\mathrm{on}} = 3.5 + 6(1-s)$ dB (5 dB by default) and the leave threshold is $\theta_{\mathrm{off}} = 0.6 \theta_{\mathrm{on}}$. The first 187 frames (1 s) are excluded because of a recorder start transient: $e = -\infty$ there, set after $F_v$ is computed. The motion mask is the union of the connected runs of frames with $e(k) > \theta_{\mathrm{off}}$ that contain at least one frame with $e(k) > \theta_{\mathrm{on}}$. Interior gaps shorter than 0.2 s (at most 37 frames) are then filled, and after that runs shorter than 0.3 s (at most 56 frames) are removed.
 
 *Splitting back-to-back movements.* In dense motion sequences the tonal statistic stays above its floor during short pauses (0.2-0.6 s), but broadband 1-17 kHz energy returns to its floor. For the five bands 1-2, 2-4, 4-9, 9-12 and 12-17 kHz, let $P_{c,b}(k)$ be the band-mean power of the $M_p$-STFT in dB and $F_{c,b}(k)$ its slow floor, computed with the same operator as $F_v$. The broadband excess is
 
@@ -53,19 +53,19 @@ D(k) = \mathrm{med}_{19}\left[\frac{1}{5C}\sum_{c}\sum_{b}\ \mathrm{clip}\left(P
 
 Inside every run longer than 4 s, sub-runs where $D < 2.5$ dB for at least 0.2 s are removed from the mask. The gap-filling and minimum-length rules are then applied again.
 
-*Recorder stop and timestamps.* A final run that reaches the last frame and is shorter than 1 s is dropped, because it corresponds to recorder handling. A run over frames $[a, b)$ is reported as $[aH/f_s,\ \min(bH/f_s, N/f_s)]$ seconds in the segments CSV.
+*Recorder stop and timestamps.* A final run that extends to the last or second-to-last frame and is shorter than 1 s (at most 187 frames) is dropped, because it corresponds to recorder handling. A run over frames $[a, b)$, with $b$ exclusive, is reported as $[aH/f_s,\ \min(bH/f_s, N/f_s)]$ seconds, rounded to 1 ms, in the segments CSV.
 
-*Interference flag.* Motion raised the 25-38 kHz band by at most 0.04 dB in our recordings, whereas broadband non-robot noise raises it by tens of dB. The 25-38 kHz band-mean power (channel mean of per-channel dB levels, 0.25 s moving average) is compared with its slow floor. Frames more than 6 dB above the floor are flagged as broadband non-robot interference, and a segment gets `interference = 1` when more than half of its frames are flagged.
+*Interference flag.* In the two recordings we measured, motion raised the 25-38 kHz band by at most 0.04 dB, whereas the broadband non-robot bursts in the 504 g recording raise it by 20-30 dB. The 25-38 kHz band-mean power of the $M_p$-STFT is taken in dB per channel, averaged over channels, and smoothed by a 47-frame (0.25 s) moving average. It is then compared with its slow floor, computed with the same operator as $F_v$. Frames more than 6 dB above the floor are flagged as broadband non-robot interference, and a segment gets `interference = 1` when more than half of its frames are flagged.
 
 #### 2. Noise estimation
 
-Magnitudes $|X^{p}_c(k,f)|$ of the $M_p$-STFT are stored for every 9th frame (48 ms spacing). A stored frame is eligible if it lies more than 46 frames (0.245 s) from any motion frame, is not interference-flagged, is not within the first 1 s, and its window lies fully inside the file. Frames are split into $\max(1, \mathrm{round}(K/(60r)))$ equal-length blocks (about 60 s), which follow step changes in the background. For each channel, block and bin, $\tilde N_{c,j}(f)$ is the median of the eligible magnitudes. A block with fewer than 50 eligible frames uses the whole-file median instead; if the whole file has fewer than 50, the 20th percentile of all stored frames is used. The noise power is
+Magnitudes $|X^{p}_c(k,f)|$ of the $M_p$-STFT are stored for every 9th frame (48 ms spacing). A stored frame is eligible if it lies more than 46 frames (0.245 s) from any motion frame, is not interference-flagged, is not within the first 1 s, and its window lies fully inside the file. Frames are split into $\max(1, \mathrm{round}(K/(60r)))$ equal-length blocks (about 60 s), so the profile can follow slow changes in the background; a step change is spread over about one block. For each channel, block and bin, $\tilde N_{c,j}(f)$ is the median of the eligible magnitudes. A block with fewer than 50 eligible frames uses the median over all eligible frames in the file instead. If the file has fewer than 50 eligible frames, every block uses the 20th percentile over all stored frames, eligible or not. The noise power is
 
 ```math
 \lambda_c(k,f) = \frac{1}{\ln 2}\ \mathcal{I}_k\!\left[\tilde N_{c,j}(f)^2\right]
 ```
 
-where $\mathcal{I}_k$ interpolates linearly between block centres. The factor $1/\ln 2$ converts a median of $|X|^2$ to a mean, since $|X|^2$ is exponentially distributed for circular complex Gaussian noise.
+where $\mathcal{I}_k$ interpolates linearly between block centres $(j + 0.5)K/n_{\mathrm{blocks}}$ and holds the first and last block values beyond the outermost centres. The factor $1/\ln 2$ converts a median of $|X|^2$ to a mean, since $|X|^2$ is exponentially distributed for circular complex Gaussian noise.
 
 #### 3. Spectral gain
 
@@ -76,26 +76,26 @@ With $\bar P_c(k,f)$ the periodogram $|X^{p}_c|^2$ averaged over a centred box o
 G_c = \max\!\left(\sqrt{\frac{\xi_c}{1+\xi_c}},\ G_{\min}\right) = \max\!\left(\sqrt{\max\!\left(1 - \frac{\beta\,\lambda_c}{\bar P_c},\ 0\right)},\ G_{\min}\right)
 ```
 
-This is power spectral subtraction with an over-subtraction factor $\beta$ (Berouti et al., 1979) and a gain floor $G_{\min}$, computed from a locally averaged periodogram instead of the instantaneous one (compare the magnitude averaging of Boll, 1979). Averaging suppresses the frame-to-frame gain fluctuations in noise-dominated regions that are heard as musical noise ("static"). The gain is then averaged over 3 frames, and set to zero for bins above 20 kHz. This removes a continuous 40 kHz tone of unknown origin present in all recordings. Motion-related energy above 20 kHz was at most about 1 dB (20-25 kHz) in our measurements.
+This is power spectral subtraction with an over-subtraction factor $\beta$ (called $\alpha$ by Berouti et al., 1979) and a gain floor $G_{\min}$ in place of Berouti's noise-proportional spectral floor. It is computed from a locally averaged periodogram instead of the instantaneous one (compare the magnitude averaging of Boll, 1979). Averaging suppresses the frame-to-frame gain fluctuations in noise-dominated regions that are heard as musical noise ("static"). After the floor, the gain is averaged over 3 frames and then set to zero for bins above 20 kHz (first zeroed bin 20.02 kHz). This removes a continuous 40 kHz tone of unknown origin present in all recordings. In the two recordings we measured, motion-related energy above 20 kHz was at most about 1 dB, at 20-25 kHz.
 
-At the default denoise strength $d = 0.6$, $\beta = 2$ and $G_{\min} = -25$ dB. Both scale with $\rho(d) = d/0.6$ for $d \le 0.6$ and $\rho(d) = 1 + 0.25(d-0.6)/0.4$ above, as $\beta = 2\rho$ and $G_{\min} = 10^{-25\rho/20}$. At $d = 0$ the gain is 1 below 20 kHz. The gain is real-valued, so the STFT phase is left unchanged.
+At the default denoise strength $d = 0.6$, $\beta = 2$ and $G_{\min} = -25$ dB. Both scale with $\rho(d) = d/0.6$ for $d \le 0.6$ and $\rho(d) = 1 + 0.25(d-0.6)/0.4$ above, as $\beta = 2\rho$ and $G_{\min} = 10^{-25\rho/20}$. $d$ is clipped to $[0, 1]$, so $\rho \le 1.25$. At $d = 0$ the gain is 1 below 20 kHz. The gain is real-valued, so the STFT phase is left unchanged.
 
 #### 4. Gate and resynthesis
 
-The binary motion mask $m(k)$ becomes a soft gate $g(k)$. $g = 1$ on motion frames, with a raised-cosine attack of up to 0.05 s before each segment and a raised-cosine release of up to 0.3 s after it:
+The binary motion mask $m(k)$ becomes a soft gate $g(k)$. Before a final 3-frame smoothing, $g = 1$ on motion frames. Each segment also gets a raised-cosine attack of up to 9 frames (0.05 s) before it and a raised-cosine release of up to 56 frames (0.3 s) after it:
 
 ```math
 g_{\text{release}}(b+n) = \tfrac12\left(1 + \cos\frac{\pi(n+1)}{Q+1}\right), \quad n = 0,\dots,Q-1
 ```
 
-The attack is the mirror image. Here $b$ is the segment's end frame and $Q$ the ramp length in frames. On each side of a segment, the ramp length is scaled by $\mathrm{clip}((\Delta - 0.08)/0.35, 0, 1)$, where $\Delta$ is the pause in seconds to the neighbouring segment on that side. As a result, about 80 ms of every pause stays closed, minus frame rounding and smoothing, so consecutive movements remain separated. Mask pauses are at least 0.2 s long after gap filling. Overlapping ramps combine by maximum, and the gate is smoothed over 3 frames. The outputs are
+Here $b$ is the first frame after the segment, i.e. the exclusive end of $[a, b)$, and $Q$ is the release length in frames. The attack is the mirror image, with length $P$ on frames $a-P, \dots, a-1$. On each side of a segment, the ramp length is scaled by $s = \mathrm{clip}((\Delta - 0.08)/0.35, 0, 1)$ and rounded to whole frames: $P = \mathrm{round}(9.375 s)$ and $Q = \mathrm{round}(56.25 s)$. $\Delta$ is the pause in seconds to the neighbouring segment on that side, with $s = 1$ if there is none. Mask pauses are at least 0.2 s long after gap filling. The gate is exactly zero for at least about 70 ms of every pause: the 80 ms margin, less frame rounding and the smoothing. Pauses longer than 0.43 s stay closed for all but about 0.36 s. Consecutive movements therefore remain separated. Ramps combine with the mask by maximum, and the gate is then smoothed with a centred 3-frame moving average. The outputs are
 
 ```math
-\hat X_c(k,f) = g(k)\,G_c(k,f)\,X^{p}_c(k,f) \;\xrightarrow{\ \text{inverse STFT (weighted overlap-add)}\ }\ \texttt{clean}, \qquad
-\texttt{raw\_gated}_c[n] = g(n/H)\,x_c[n]
+\hat X_c(k,f) = g(k)\,G_c(k,f)\,X^{p}_c(k,f) \;\xrightarrow{\ \text{inverse STFT (weighted overlap-add)}\ }\ \mathtt{clean}_c[n], \qquad
+\mathtt{rawgated}_c[n] = g(n/H)\,x_c[n]
 ```
 
-where $g(n/H)$ is linearly interpolated between frame centres, and both files are written as 24-bit PCM. Samples whose overlapping frames all have $g = 0$ are exactly zero in both outputs. Resynthesis runs in 20 s blocks with 21 frames of STFT context on each side, and the outputs are bit-identical for block sizes of 7, 20 and 1000 s.
+where $g(n/H)$ is linearly interpolated between frame centres. Both files are written as 24-bit PCM for integer-PCM input such as ours, and as 32-bit float for floating-point input. Samples whose overlapping frames all have $g = 0$ are exactly zero in both outputs. Resynthesis runs in 20 s blocks with 21 frames of STFT context on each side, and the outputs are bit-identical for block sizes of 7, 20 and 1000 s.
 
 #### 5. Parameters
 
@@ -104,19 +104,19 @@ where $g(n/H)$ is linearly interpolated between frame centres, and both files ar
 | Grid | hop / processing window / detection window | 512 / 2048 / 8192 samples (5.33 / 21.3 / 85.3 ms) |
 | Detection | band; bin background | 100-1000 Hz; 40th percentile per 30 s block |
 | Detection | feature smoothing; slow floor | 19-frame median; 10th percentile over 61 s of 1 s 20th percentiles |
-| Detection | $\theta_{on}$, $\theta_{off}$ | $3.5 + 6(1-s)$ dB (5 dB at $s = 0.75$), 0.6 $\theta_{on}$ |
+| Detection | $\theta_{\mathrm{on}}$, $\theta_{\mathrm{off}}$ | $3.5 + 6(1-s)$ dB (5 dB at $s = 0.75$), 0.6 $\theta_{\mathrm{on}}$ |
 | Detection | min gap; min segment; start guard | 0.2 s; 0.3 s; 1 s |
 | Detection | split: min run; dip level; dip length | 4 s; 2.5 dB; 0.2 s |
 | Interference | band; threshold; segment rule | 25-38 kHz; 6 dB over floor; > 50 % of frames |
 | Noise | frame decimation; motion guard; block; min frames | every 9th frame; ±0.245 s; 60 s; 50 |
 | Gain | periodogram smoothing; $\beta$; $G_{\min}$; gain smoothing; low-pass | 9 frames × 3 bins; 2; -25 dB; 3 frames; 20 kHz |
-| Gate | attack; release; min closed pause; smoothing | 0.05 s; 0.3 s; 0.08 s; 3 frames |
+| Gate | max attack; max release; pause margin before rounding and smoothing; smoothing | 0.05 s (9 frames); 0.3 s (56 frames); 0.08 s; 3 frames |
 
 ### Evaluation
 
 **Data.** Nine 4-channel, 96 kHz, 24-bit recordings. Two are "controller interleaved" scripts (235 s and 243 s, one movement every 2-4 s). Seven are a "multi-joint" script (747-758 s): 24 cm with payloads of 257, 504 and 752 g, a 24 cm recording labelled `rot90_ccw`, a 24 cm recording from an earlier session, and 48 cm and 96 cm. The distances are as given in the file names. The multi-joint recordings replay the same script at constant offsets. Normalised cross-correlation peaks are 0.91-0.97 for the six uncontaminated recordings, and the lag is constant to within 50 ms over 750 s. The 504 g recording contains about 90-130 s of broadband hiss bursts and clipping, so it is reported separately.
 
-**Reference labels.** No kinematic log was available, so reference segments were derived from the audio independently of the detector code. Per 50 ms frame, spectral excess over a blockwise 20th-percentile background was computed on channels 1 and 3, both as the mean excess over 150 Hz-20 kHz and as the mean of the 8 highest-excess bins. These were smoothed over 250 ms and converted to a robust z-score. For the multi-joint script, the median z over six time-aligned recordings forms a consensus that is shifted into each file's time. Hysteresis (on at $z > 2.5$, off at $z < 1.25$, minimum duration and gap 0.3 s) gives tier-1 (confident) segments, and a lower threshold gives tier-2 (faint) segments. A detection matches a reference segment if their IoU exceeds 0.3 or their onsets differ by at most 0.25 s. Precision counts matches to either tier, recall and F1 use tier 1, and frame IoU uses a 10 ms raster with tier-2 regions ignored. The labels share the spectral-excess family with the detector, so they are not fully independent. The reference-free cross-recording check below addresses this.
+**Reference labels.** No kinematic log was available, so reference segments were derived from the audio independently of the detector code. A log-frequency spectrogram in non-overlapping 50 ms frames was computed on the second and fourth channels. Per bin between 150 Hz and 20 kHz, a background was taken as the 20th percentile over 20 s blocks, interpolated between blocks. The excess over it was clipped to 0-20 dB and summarised two ways: as the mean over bins, and as the mean of the 8 highest-excess bins. Both were averaged over the two channels and smoothed over 250 ms. Each was converted to a robust z-score (baseline: 20th percentile over 30 s; scale: median absolute deviation of the quieter 60 % of values), and $z$ is the larger of the two. For the multi-joint script, the median z over six time-aligned recordings forms a consensus that is shifted into each file's time. Hysteresis (on at $z > 2.5$, off at $z < 1.25$, minimum duration and gap 0.3 s) gives tier-1 (confident) segments, and a lower threshold gives tier-2 (faint) segments. A detection matches a reference segment if their IoU exceeds 0.3 or their onsets differ by at most 0.25 s. Precision counts matches to either tier, recall and F1 use tier 1, and frame IoU uses a 10 ms raster with tier-2 regions ignored. The labels share the spectral-excess family with the detector, so they are not fully independent. The reference-free cross-recording check below addresses this.
 
 **Detection.** Defaults ($s = 0.75$), whole files. "Previous" is `legacy_v3.py`: positive spectral flux in 2-9 kHz on one channel, a percentile/standard-deviation threshold and a 0.4 s median filter. Detector parameters were chosen using the eight labelled recordings, primarily ctrl S3, 24 cm/257 g and 96 cm. The earlier-session 24 cm recording is the hold-out. It has no labels of its own and is scored against the consensus at its measured lag of +0.124 s. It was used only to confirm one post-hoc change, the split dip length.
 
